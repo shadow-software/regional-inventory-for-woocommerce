@@ -3,7 +3,7 @@
  * Plugin Name:       Regional Inventory for WooCommerce
  * Plugin URI:        https://github.com/shadow-software/regional-inventory-for-woocommerce
  * Description:       Continent/region inventory pools, atomic reservations, and market-aware stock for WooCommerce.
- * Version:           0.1.0
+ * Version:           1.0.0
  * Requires at least: 6.0
  * Requires PHP:      7.4
  * Author:            Shadow Software
@@ -20,7 +20,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 	exit;
 }
 
-define( 'RIFW_VERSION', '0.1.0' );
+define( 'RIFW_VERSION', '1.0.0' );
 define( 'RIFW_FILE', __FILE__ );
 define( 'RIFW_PATH', plugin_dir_path( __FILE__ ) );
 

@@ -4,7 +4,7 @@ Tags: woocommerce, inventory, stock, warehouse, multi-location
 Requires at least: 6.0
 Tested up to: 6.8
 Requires PHP: 7.4
-Stable tag: 0.1.0
+Stable tag: 1.0.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -34,6 +34,11 @@ No. One product identity; separate balances and reservations per region.
 No. This plugin is free and GPL-licensed.
 
 == Changelog ==
+
+= 1.0.0 =
+* First public release: continent/region inventory pools with one shared stock
+  balance per translated product, atomic reservations, and WooCommerce /
+  Store API integration.
 
 = 0.1.0 =
 * Scaffold for WordPress.org submission and TDD implementation.

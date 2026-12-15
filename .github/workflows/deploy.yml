@@ -1,0 +1,217 @@
+name: Deploy
+
+# GitHub Release ZIP, WordPress.org SVN publish, and readme/assets sync.
+# Adapted from shadow-software-crypto-for-woocommerce (same estate template).
+
+on:
+  push:
+    tags:
+      - '[0-9]+.[0-9]+.[0-9]+'
+      - '[0-9]+.[0-9]+.[0-9]+-*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing tag to (re)build a GitHub Release for'
+        required: false
+        type: string
+      sync_readme_assets:
+        description: 'Sync wp.org readme and .wordpress-org assets only (no version bump)'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: >-
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/'))
+      || (github.event_name == 'workflow_dispatch' && inputs.tag != '')
+    name: Build ZIP and publish GitHub Release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+
+      - name: Resolve the version
+        id: version
+        run: |
+          version="${{ github.event.inputs.tag || github.ref_name }}"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "Building release for version: ${version}"
+
+      - name: Verify the tag matches the plugin version everywhere
+        run: |
+          set -euo pipefail
+          tag="${{ steps.version.outputs.version }}"
+
+          header="$(grep -oE '^\s*\*\s*Version:\s*\S+' regional-inventory-for-woocommerce.php | awk '{print $NF}')"
+          const="$(grep -oE "RIFW_VERSION',\s*'[^']+'" regional-inventory-for-woocommerce.php | grep -oE "'[0-9][^']*'" | tr -d "'")"
+          stable="$(grep -oE '^Stable tag:\s*\S+' readme.txt | awk '{print $NF}')"
+
+          echo "tag=${tag}  header=${header}  const=${const}  stable_tag=${stable}"
+
+          fail=0
+          [ "$header" = "$tag" ] || { echo "::error::Plugin header Version ($header) != tag ($tag)"; fail=1; }
+          [ "$const"  = "$tag" ] || { echo "::error::RIFW_VERSION ($const) != tag ($tag)"; fail=1; }
+          [ "$stable" = "$tag" ] || { echo "::error::readme.txt Stable tag ($stable) != tag ($tag)"; fail=1; }
+
+          if [ "$fail" -ne 0 ]; then
+            echo "::error::Version mismatch. Bump every place to ${tag} before tagging."
+            exit 1
+          fi
+
+      - name: Build the lean installable ZIP
+        id: build
+        run: |
+          set -euo pipefail
+          slug="regional-inventory-for-woocommerce"
+          version="${{ steps.version.outputs.version }}"
+          zip="${slug}.${version}.zip"
+
+          # git archive applies .gitattributes export-ignore, so the ZIP contains
+          # ONLY the runtime plugin — no tests, docs, CI, composer, or wp.org
+          # assets — nested under the slug directory, exactly as WordPress expects
+          # from an uploaded ZIP.
+          mkdir -p dist
+          git archive --format=zip --prefix="${slug}/" -o "dist/${zip}" "${{ steps.version.outputs.version }}"
+
+          echo "zip=dist/${zip}" >> "$GITHUB_OUTPUT"
+          echo "Built dist/${zip}"
+
+      - name: Verify the ZIP is lean and installable
+        run: |
+          set -euo pipefail
+          zip="${{ steps.build.outputs.zip }}"
+
+          echo "── ZIP contents ──"
+          unzip -l "$zip"
+
+          unzip -l "$zip" | grep -q 'regional-inventory-for-woocommerce/regional-inventory-for-woocommerce.php' \
+            || { echo "::error::Main plugin file missing from the ZIP"; exit 1; }
+
+          if unzip -l "$zip" | grep -Eq 'tests/|docs/|\.github|composer\.(json|lock)|phpcs|phpstan|phpunit|\.distignore|\.gitattributes|\.wordpress-org|README\.md|CONTRIBUTING\.md|SECURITY\.md'; then
+            echo "::error::Development or repo files leaked into the installable ZIP"
+            exit 1
+          fi
+
+          echo "ZIP is lean and installable."
+
+      - name: Extract release notes from the changelog
+        id: notes
+        run: |
+          set -euo pipefail
+          version="${{ steps.version.outputs.version }}"
+
+          body="$(bash .github/extract-changelog.sh "$version" readme.txt || true)"
+          if [ -z "$body" ]; then
+            body="See the changelog in readme.txt."
+          fi
+
+          {
+            echo "## Regional Inventory for WooCommerce ${version}"
+            echo
+            echo "$body"
+            echo
+            echo "---"
+            echo
+            echo "**Install:** download \`regional-inventory-for-woocommerce.${version}.zip\` below, then in your WordPress admin go to **Plugins → Add New → Upload Plugin**, choose the ZIP, and click **Install Now**. Requires WooCommerce."
+            echo
+            echo "**Also on WordPress.org:** https://wordpress.org/plugins/regional-inventory-for-woocommerce/"
+            echo
+            echo "**Documentation & source:** https://github.com/shadow-software/regional-inventory-for-woocommerce#readme"
+            echo
+            echo "Developed & maintained by [Shadow Software LLC](https://shadowsoftware.com/)."
+          } > release-notes.md
+
+          echo "Wrote release notes:"
+          cat release-notes.md
+
+      - name: Publish the GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ steps.version.outputs.version }}
+          name: ${{ steps.version.outputs.version }}
+          body_path: release-notes.md
+          files: ${{ steps.build.outputs.zip }}
+          draft: false
+          prerelease: ${{ contains(steps.version.outputs.version, '-') }}
+          fail_on_unmatched_files: true
+
+  wporg-deploy:
+    if: >-
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/'))
+      || (github.event_name == 'workflow_dispatch'
+          && inputs.tag == ''
+          && inputs.sync_readme_assets != true)
+    name: Publish to WordPress.org
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Guard — require WordPress.org credentials
+        id: guard
+        run: |
+          if [ -z "${{ secrets.SVN_USERNAME }}" ] || [ -z "${{ secrets.SVN_PASSWORD }}" ]; then
+            echo "WordPress.org SVN credentials are not configured; skipping deploy."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Deploy plugin + assets to WordPress.org
+        id: deploy
+        if: steps.guard.outputs.ready == 'true'
+        uses: 10up/action-wordpress-plugin-deploy@stable
+        with:
+          generate-zip: true
+        env:
+          SVN_USERNAME: ${{ secrets.SVN_USERNAME }}
+          SVN_PASSWORD: ${{ secrets.SVN_PASSWORD }}
+          SLUG: regional-inventory-for-woocommerce
+          ASSETS_DIR: .wordpress-org
+
+      - name: Upload published ZIP artifact
+        if: steps.guard.outputs.ready == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: regional-inventory-for-woocommerce-${{ github.ref_name }}
+          path: ${{ steps.deploy.outputs.zip-path }}
+
+  wporg-assets:
+    if: github.event_name == 'workflow_dispatch' && inputs.sync_readme_assets == true
+    name: Sync readme + assets to WordPress.org
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Guard — require WordPress.org credentials
+        id: guard
+        run: |
+          if [ -z "${{ secrets.SVN_USERNAME }}" ] || [ -z "${{ secrets.SVN_PASSWORD }}" ]; then
+            echo "WordPress.org SVN credentials are not configured; skipping."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Update readme + assets on WordPress.org
+        if: steps.guard.outputs.ready == 'true'
+        uses: 10up/action-wordpress-plugin-asset-update@stable
+        env:
+          SVN_USERNAME: ${{ secrets.SVN_USERNAME }}
+          SVN_PASSWORD: ${{ secrets.SVN_PASSWORD }}
+          SLUG: regional-inventory-for-woocommerce
+          ASSETS_DIR: .wordpress-org
